@@ -1,0 +1,13 @@
+.venv/
+.venv-cuda/
+app/target/
+dist/
+__pycache__/
+*.py[cod]
+*$py.class
+recordings/*.wav
+models/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
