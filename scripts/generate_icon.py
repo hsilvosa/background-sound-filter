@@ -117,17 +117,53 @@ def _encode_png(rgba: np.ndarray) -> bytes:
     )
 
 
+def _encode_ico_dib(rgba: np.ndarray) -> bytes:
+    """Encode RGBA image as 32-bit BGRA BMP/DIB + 1-bpp AND mask for standard ICO entries."""
+    h, w, _ = rgba.shape
+    flipped = rgba[::-1]
+    bgra = flipped[:, :, [2, 1, 0, 3]].astype(np.uint8).tobytes()
+
+    and_row_bytes = ((w + 31) // 32) * 4
+    and_mask = bytearray(and_row_bytes * h)
+    alpha = flipped[:, :, 3]
+    for y in range(h):
+        row_off = y * and_row_bytes
+        for x in range(w):
+            if alpha[y, x] == 0:
+                and_mask[row_off + (x // 8)] |= 0x80 >> (x % 8)
+
+    bih = struct.pack(
+        "<IiiHHIIiiII",
+        40,
+        w,
+        h * 2,
+        1,
+        32,
+        0,
+        len(bgra) + len(and_mask),
+        0,
+        0,
+        0,
+        0,
+    )
+    return bih + bgra + bytes(and_mask)
+
+
 def _write_ico(path: Path, sizes: list[int]) -> None:
-    pngs = [_encode_png(render_icon_rgba(s)) for s in sizes]
+    frames = []
+    for s in sizes:
+        rgba = render_icon_rgba(s)
+        frames.append(_encode_png(rgba) if s >= 256 else _encode_ico_dib(rgba))
+
     header = struct.pack("<HHH", 0, 1, len(sizes))
     offset = 6 + 16 * len(sizes)
     entries = []
-    for s, data in zip(sizes, pngs):
+    for s, data in zip(sizes, frames):
         w_byte = 0 if s >= 256 else s
         h_byte = 0 if s >= 256 else s
         entries.append(struct.pack("<BBBBHHII", w_byte, h_byte, 0, 0, 1, 32, len(data), offset))
         offset += len(data)
-    path.write_bytes(header + b"".join(entries) + b"".join(pngs))
+    path.write_bytes(header + b"".join(entries) + b"".join(frames))
 
 
 def main() -> None:

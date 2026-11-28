@@ -1,5 +1,7 @@
 //! Polished native egui dark-mode control panel for VoiceClean.
 
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -8,7 +10,7 @@ use eframe::egui::{
 
 use crate::audio::{list_wasapi_devices, AudioController, DeviceList};
 use crate::config::{set_autostart_enabled, AppConfig, SuppressionPreset};
-use crate::tray::{TrayCommand, TrayController};
+use crate::tray::{find_app_hwnd, TrayCommand, TrayController};
 
 const VBCABLE_URL: &str = "https://vb-audio.com/Cable/";
 
@@ -24,11 +26,13 @@ const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68);
 
 pub struct VoiceCleanApp {
     cfg: AppConfig,
+    shared_cfg: Arc<Mutex<AppConfig>>,
     audio: AudioController,
     tray: Option<TrayController>,
     devices: DeviceList,
-    visible: bool,
-    allow_exit: bool,
+    visible: Arc<AtomicBool>,
+    allow_exit: Arc<AtomicBool>,
+    hwnd: Arc<AtomicIsize>,
     notice: Option<String>,
     in_peak_db: f32,
     out_peak_db: f32,
@@ -43,21 +47,37 @@ impl VoiceCleanApp {
     ) -> Self {
         apply_dark_theme(&cc.egui_ctx);
         let devices = list_wasapi_devices();
-        let tray = TrayController::new(cc.egui_ctx.clone(), cfg.bypass).ok();
-        let visible = !cfg.start_minimized;
+        let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
+        let visible_flag = !cfg.start_minimized;
+        let visible = Arc::new(AtomicBool::new(visible_flag));
+        let allow_exit = Arc::new(AtomicBool::new(false));
+        let hwnd = Arc::new(AtomicIsize::new(find_app_hwnd()));
 
-        if !visible {
+        let tray = TrayController::new(
+            cc.egui_ctx.clone(),
+            Arc::clone(&shared_cfg),
+            audio.control_handle(),
+            Arc::clone(&visible),
+            Arc::clone(&allow_exit),
+            Arc::clone(&hwnd),
+            cfg.bypass,
+        )
+        .ok();
+
+        if !visible_flag {
             cc.egui_ctx
                 .send_viewport_cmd(ViewportCommand::Visible(false));
         }
 
         Self {
             cfg,
+            shared_cfg,
             audio,
             tray,
             devices,
             visible,
-            allow_exit: false,
+            allow_exit,
+            hwnd,
             notice: None,
             in_peak_db: -90.0,
             out_peak_db: -90.0,
@@ -66,7 +86,7 @@ impl VoiceCleanApp {
     }
 
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
-        self.visible = show;
+        self.visible.store(show, Ordering::SeqCst);
         ctx.send_viewport_cmd(ViewportCommand::Visible(show));
         if show {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -74,7 +94,14 @@ impl VoiceCleanApp {
         }
     }
 
+    fn sync_shared_cfg(&self) {
+        if let Ok(mut guard) = self.shared_cfg.lock() {
+            *guard = self.cfg.clone();
+        }
+    }
+
     fn apply_dsp_change(&mut self) {
+        self.sync_shared_cfg();
         self.audio.update_dsp_config(self.cfg.clone());
         if let Some(ref tray) = self.tray {
             tray.sync_bypass(self.cfg.bypass);
@@ -82,7 +109,7 @@ impl VoiceCleanApp {
         self.cfg.save();
     }
 
-    fn handle_tray_events(&mut self, ctx: &egui::Context) {
+    fn handle_tray_events(&mut self, ctx: &egui::Context) -> bool {
         let cmds: Vec<TrayCommand> = self
             .tray
             .as_ref()
@@ -91,39 +118,58 @@ impl VoiceCleanApp {
 
         for cmd in cmds {
             match cmd {
-                TrayCommand::ShowHide => {
-                    let next = !self.visible;
-                    self.set_visible(ctx, next);
+                TrayCommand::SyncVisible(show) => {
+                    self.set_visible(ctx, show);
                 }
-                TrayCommand::ToggleBypass => {
-                    self.cfg.bypass = !self.cfg.bypass;
-                    self.apply_dsp_change();
-                }
-                TrayCommand::SetPreset(p) => {
-                    self.cfg.apply_preset(p);
-                    self.cfg.bypass = false;
-                    self.apply_dsp_change();
+                TrayCommand::ConfigChanged => {
+                    if let Ok(guard) = self.shared_cfg.lock() {
+                        self.cfg = guard.clone();
+                    }
+                    if let Some(ref tray) = self.tray {
+                        tray.sync_bypass(self.cfg.bypass);
+                    }
                 }
                 TrayCommand::Quit => {
-                    self.allow_exit = true;
+                    self.allow_exit.store(true, Ordering::SeqCst);
+                    self.tray = None;
+                    self.audio.request_shutdown();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return true;
                 }
             }
         }
+        false
     }
 }
 
 impl eframe::App for VoiceCleanApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_tray_events(ctx);
+        if self.hwnd.load(Ordering::Relaxed) == 0 {
+            let h = find_app_hwnd();
+            if h != 0 {
+                self.hwnd.store(h, Ordering::SeqCst);
+            }
+        }
 
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.set_visible(ctx, false);
+        if self.handle_tray_events(ctx) || self.allow_exit.load(Ordering::SeqCst) {
+            self.tray = None;
+            self.audio.request_shutdown();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
 
-        if !self.visible {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.allow_exit.load(Ordering::SeqCst) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.set_visible(ctx, false);
+                return;
+            }
+            self.tray = None;
+            self.audio.request_shutdown();
+            return;
+        }
+
+        if !self.visible.load(Ordering::Relaxed) {
             // Zero repaints while hidden in system tray -> 0% GPU usage.
             return;
         }
@@ -550,6 +596,7 @@ impl eframe::App for VoiceCleanApp {
                     }
 
                     if dev_changed {
+                        self.sync_shared_cfg();
                         self.cfg.save();
                         self.audio.update_devices(self.cfg.clone());
                     }
@@ -562,6 +609,7 @@ impl eframe::App for VoiceCleanApp {
                         match set_autostart_enabled(auto) {
                             Ok(()) => {
                                 self.cfg.autostart_windows = auto;
+                                self.sync_shared_cfg();
                                 self.cfg.save();
                                 self.notice = None;
                             }
@@ -575,6 +623,7 @@ impl eframe::App for VoiceCleanApp {
                         .checkbox(&mut self.cfg.start_minimized, "En bandeja")
                         .changed()
                     {
+                        self.sync_shared_cfg();
                         self.cfg.save();
                     }
 
@@ -587,7 +636,9 @@ impl eframe::App for VoiceCleanApp {
                             )
                             .clicked()
                         {
-                            self.allow_exit = true;
+                            self.allow_exit.store(true, Ordering::SeqCst);
+                            self.tray = None;
+                            self.audio.request_shutdown();
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
                         if ui.button("Ocultar").clicked() {
@@ -600,6 +651,11 @@ impl eframe::App for VoiceCleanApp {
                     ui.label(RichText::new(err).size(11.0).color(ACCENT_RED));
                 }
             });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.tray = None;
+        self.audio.stop();
     }
 }
 

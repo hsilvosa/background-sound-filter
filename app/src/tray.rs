@@ -1,19 +1,109 @@
-//! Windows System Tray integration with supersampled active/bypass icons.
+//! Windows System Tray integration with supersampled active/bypass icons and Win32 wakeups.
 
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::config::SuppressionPreset;
+use crate::audio::AudioControlHandle;
+use crate::config::{AppConfig, SuppressionPreset};
+
+#[cfg(target_os = "windows")]
+mod win32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumThreadWindows(
+            dw_thread_id: u32,
+            lp_fn: unsafe extern "system" fn(isize, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowTextW(h_wnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(h_wnd: isize) -> i32;
+        fn PostMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+    }
+
+    const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const WM_CLOSE: u32 = 0x0010;
+
+    unsafe extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == "VoiceClean" {
+                let out = &mut *(lparam as *mut isize);
+                *out = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+
+    pub fn find_app_hwnd() -> isize {
+        let mut found: isize = 0;
+        unsafe {
+            let tid = GetCurrentThreadId();
+            let _ = EnumThreadWindows(tid, enum_cb, (&mut found as *mut isize) as isize);
+        }
+        found
+    }
+
+    pub fn show_window(hwnd: isize) {
+        if hwnd != 0 {
+            unsafe {
+                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    pub fn hide_window(hwnd: isize) {
+        if hwnd != 0 {
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn post_close(hwnd: isize) {
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win32 {
+    pub fn find_app_hwnd() -> isize {
+        0
+    }
+    pub fn show_window(_hwnd: isize) {}
+    pub fn hide_window(_hwnd: isize) {}
+    pub fn post_close(_hwnd: isize) {}
+}
+
+pub use win32::find_app_hwnd;
 
 #[derive(Debug, Clone, Copy)]
 pub enum TrayCommand {
-    ShowHide,
-    ToggleBypass,
-    SetPreset(SuppressionPreset),
+    SyncVisible(bool),
+    ConfigChanged,
     Quit,
 }
 
@@ -139,7 +229,15 @@ fn generate_tray_icon(bypass: bool) -> Icon {
 }
 
 impl TrayController {
-    pub fn new(ctx: egui::Context, initial_bypass: bool) -> Result<Self, String> {
+    pub fn new(
+        ctx: egui::Context,
+        shared_cfg: Arc<Mutex<AppConfig>>,
+        audio_handle: AudioControlHandle,
+        visible: Arc<AtomicBool>,
+        allow_exit: Arc<AtomicBool>,
+        hwnd: Arc<AtomicIsize>,
+        initial_bypass: bool,
+    ) -> Result<Self, String> {
         let menu = Menu::new();
         let show_item = MenuItem::new("Mostrar / Ocultar", true, None);
         let bypass_item = CheckMenuItem::new("Bypass (Sin filtro)", true, initial_bypass, None);
@@ -187,29 +285,60 @@ impl TrayController {
         {
             let tx_m = tx.clone();
             let ctx_m = ctx.clone();
+            let cfg_m = Arc::clone(&shared_cfg);
+            let audio_m = audio_handle.clone();
+            let vis_m = Arc::clone(&visible);
+            let exit_m = Arc::clone(&allow_exit);
+            let hwnd_m = Arc::clone(&hwnd);
             thread::Builder::new()
                 .name("tray-menu-listener".to_string())
                 .spawn(move || {
                     while let Ok(ev) = MenuEvent::receiver().recv() {
-                        let cmd = if ev.id == show_id {
-                            Some(TrayCommand::ShowHide)
-                        } else if ev.id == bypass_id {
-                            Some(TrayCommand::ToggleBypass)
-                        } else if ev.id == nat_id {
-                            Some(TrayCommand::SetPreset(SuppressionPreset::Natural))
-                        } else if ev.id == bal_id {
-                            Some(TrayCommand::SetPreset(SuppressionPreset::Balanced))
-                        } else if ev.id == str_id {
-                            Some(TrayCommand::SetPreset(SuppressionPreset::Strong))
-                        } else if ev.id == quit_id {
-                            Some(TrayCommand::Quit)
-                        } else {
-                            None
-                        };
-
-                        if let Some(c) = cmd {
-                            let _ = tx_m.send(c);
+                        if ev.id == show_id {
+                            let next = !vis_m.fetch_xor(true, Ordering::SeqCst);
+                            let h = hwnd_m.load(Ordering::SeqCst);
+                            if next {
+                                win32::show_window(h);
+                            } else {
+                                win32::hide_window(h);
+                            }
+                            let _ = tx_m.send(TrayCommand::SyncVisible(next));
                             ctx_m.request_repaint();
+                        } else if ev.id == bypass_id {
+                            if let Ok(mut guard) = cfg_m.lock() {
+                                guard.bypass = !guard.bypass;
+                                audio_m.update_dsp_config(guard.clone());
+                                guard.save();
+                            }
+                            let _ = tx_m.send(TrayCommand::ConfigChanged);
+                            ctx_m.request_repaint();
+                        } else if ev.id == nat_id || ev.id == bal_id || ev.id == str_id {
+                            let preset = if ev.id == nat_id {
+                                SuppressionPreset::Natural
+                            } else if ev.id == bal_id {
+                                SuppressionPreset::Balanced
+                            } else {
+                                SuppressionPreset::Strong
+                            };
+                            if let Ok(mut guard) = cfg_m.lock() {
+                                guard.apply_preset(preset);
+                                guard.bypass = false;
+                                audio_m.update_dsp_config(guard.clone());
+                                guard.save();
+                            }
+                            let _ = tx_m.send(TrayCommand::ConfigChanged);
+                            ctx_m.request_repaint();
+                        } else if ev.id == quit_id {
+                            exit_m.store(true, Ordering::SeqCst);
+                            audio_m.request_shutdown();
+                            let _ = tx_m.send(TrayCommand::Quit);
+                            win32::post_close(hwnd_m.load(Ordering::SeqCst));
+                            ctx_m.request_repaint();
+                            thread::spawn(|| {
+                                thread::sleep(Duration::from_millis(600));
+                                std::process::exit(0);
+                            });
+                            break;
                         }
                     }
                 })
@@ -219,6 +348,8 @@ impl TrayController {
         {
             let tx_t = tx;
             let ctx_t = ctx;
+            let vis_t = visible;
+            let hwnd_t = hwnd;
             thread::Builder::new()
                 .name("tray-click-listener".to_string())
                 .spawn(move || {
@@ -227,13 +358,16 @@ impl TrayController {
                             button: MouseButton::Left,
                             button_state: MouseButtonState::Up,
                             ..
-                        }
-                        | TrayIconEvent::DoubleClick {
-                            button: MouseButton::Left,
-                            ..
                         } = ev
                         {
-                            let _ = tx_t.send(TrayCommand::ShowHide);
+                            let next = !vis_t.fetch_xor(true, Ordering::SeqCst);
+                            let h = hwnd_t.load(Ordering::SeqCst);
+                            if next {
+                                win32::show_window(h);
+                            } else {
+                                win32::hide_window(h);
+                            }
+                            let _ = tx_t.send(TrayCommand::SyncVisible(next));
                             ctx_t.request_repaint();
                         }
                     }

@@ -193,6 +193,25 @@ enum SupMsg {
     Shutdown,
 }
 
+#[derive(Clone)]
+pub struct AudioControlHandle {
+    dsp_tx: Sender<DspMsg>,
+    sup_tx: Sender<SupMsg>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl AudioControlHandle {
+    pub fn update_dsp_config(&self, cfg: AppConfig) {
+        let _ = self.dsp_tx.send(DspMsg::UpdateConfig(cfg));
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.sup_tx.send(SupMsg::Shutdown);
+        let _ = self.dsp_tx.send(DspMsg::Shutdown);
+    }
+}
+
 pub struct AudioController {
     dsp_tx: Sender<DspMsg>,
     sup_tx: Sender<SupMsg>,
@@ -236,6 +255,20 @@ impl AudioController {
             shutdown,
             handles: vec![sup_handle, dsp_handle],
         })
+    }
+
+    pub fn control_handle(&self) -> AudioControlHandle {
+        AudioControlHandle {
+            dsp_tx: self.dsp_tx.clone(),
+            sup_tx: self.sup_tx.clone(),
+            shutdown: Arc::clone(&self.shutdown),
+        }
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.sup_tx.send(SupMsg::Shutdown);
+        let _ = self.dsp_tx.send(DspMsg::Shutdown);
     }
 
     pub fn update_dsp_config(&self, cfg: AppConfig) {
@@ -411,7 +444,25 @@ fn run_supervisor(
             }
         }
 
-        thread::sleep(Duration::from_millis(100));
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(SupMsg::Shutdown) => {
+                let _ = dsp_tx.send(DspMsg::DetachRings);
+                drop(active);
+                return;
+            }
+            Ok(SupMsg::UpdateDevices(new_cfg)) => {
+                cfg = new_cfg;
+                let _ = dsp_tx.send(DspMsg::DetachRings);
+                active = None;
+                next_retry = Instant::now();
+            }
+            Ok(SupMsg::Restart) => {
+                let _ = dsp_tx.send(DspMsg::DetachRings);
+                active = None;
+                next_retry = Instant::now();
+            }
+            Err(_) => {}
+        }
     }
 
     let _ = dsp_tx.send(DspMsg::DetachRings);
