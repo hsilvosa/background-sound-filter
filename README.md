@@ -6,13 +6,12 @@
 
 <p align="center">
   Real-time microphone noise suppression for Windows, written in Rust and powered by DeepFilterNet 3.<br/>
-  0% GPU usage · Natural voice preservation · System tray · WASAPI auto-reconnect.
+  Low-overhead CPU processing · Natural voice preservation · System tray · WASAPI auto-reconnect.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-1.100+-orange?logo=rust" alt="Rust" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows" alt="Windows" />
-  <img src="https://img.shields.io/badge/GPU%20Usage-0%25-10B981" alt="0% GPU" />
   <img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License" />
 </p>
 
@@ -20,16 +19,16 @@
 
 ## Overview
 
-VoiceClean is a lightweight desktop noise suppressor designed to deliver high-quality speech enhancement with minimal compute overhead. It removes steady and transient background noise (mechanical keyboards, fans, mouse clicks, room hum) in real time without clipping speech syllables or tying up your GPU.
+VoiceClean is a lightweight desktop noise suppressor designed to deliver high-quality speech enhancement with minimal compute overhead. It removes steady and transient background noise (mechanical keyboards, fans, mouse clicks, room hum) in real time without clipping speech syllables or needing a GPU.
 
-- 0% GPU usage: runs entirely on the CPU using DeepFilterNet 3 (~0.55 ms per 10 ms frame on a Ryzen 7 5700X, RTF ~ 0.055), leaving Tensor Cores, VRAM, and GPU idle clocks untouched.
+- Low-compute CPU inference: runs on the CPU using DeepFilterNet 3 (~0.55 ms per 10 ms frame on a Ryzen 7 5700X, RTF ~ 0.055), no GPU required.
 - Three presets and live tuning:
   - `Natural` (`35 dB` attenuation limit, no post-filter, no gate) for maximum vocal fidelity.
   - `Balanced` (`60 dB` attenuation limit, `0.02` post-filter, no gate) as the default everyday setting.
   - `Strong` (`100 dB` attenuation limit, `0.03` post-filter, `-18 dB` soft gate) for silence between phrases.
   - Live sliders for attenuation limit (`10–100 dB`), post-filter strength, `75 Hz` high-pass filter, and an instant bypass toggle.
 - Lock-free WASAPI audio pipeline: SPSC ring buffers between capture, DSP, and playback threads with clock-drift trimming and automatic recovery if a USB mic is unplugged or Windows wakes from sleep.
-- System tray integration: closing the window hides it to the tray and stops UI rendering (0% idle GPU), with active/bypass status icons and quick menu controls.
+- System tray integration: closing the window hides it to the tray and stops UI rendering while hidden, with active/bypass status icons and quick menu controls.
 - Optional headphone monitor: audition your processed voice locally before routing it to Discord, OBS, or games via VB-Cable.
 
 ---

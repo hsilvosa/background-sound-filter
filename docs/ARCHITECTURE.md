@@ -18,13 +18,13 @@ WASAPI Mic ──► [SPSC RingBuffer] ──► DSP Thread (audio-dsp) ──�
 - VB-Cable loop protection:
   - Auto output selection prioritizes 2-channel `CABLE Input` over `CABLE In 16ch`.
   - Auto input selection skips `CABLE Output` if Windows accidentally sets it as default microphone.
-- 0% GPU when minimized: hiding the window stops `egui` repaints, while dedicated tray listener threads handle menu actions and wake/close the Win32 `HWND` directly (`ShowWindow`, `SetForegroundWindow`, `PostMessageW`).
+- Idle tray mode: hiding the window stops `egui` repaints, while dedicated tray listener threads handle menu actions and wake/close the Win32 `HWND` directly (`ShowWindow`, `SetForegroundWindow`, `PostMessageW`).
 
 ## 2. Measured Performance (AMD Ryzen 7 5700X)
 
 | Metric | Observed Value |
 | :--- | :--- |
-| GPU usage | 0% (CPU-only inference) |
+| Inference backend | CPU (DeepFilterNet 3, no GPU required) |
 | Mean DSP time per 10 ms frame | ~0.53–0.61 ms (RTF ~ 0.05–0.06) |
 | Executable size (`voiceclean.exe`) | ~5.8 MB (+ 13.7 MB `deepfilter.dll` + 8.0 MB ONNX archive) |
 | Typical runtime memory | ~30–60 MB |
