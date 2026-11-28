@@ -8,20 +8,20 @@ $stageDir = Join-Path $distRoot "VoiceClean-staging"
 $distDir = Join-Path $distRoot "VoiceClean"
 $version = "v0.1.0"
 
-Write-Host "=== 1. Ejecutando cargo test --release ==="
+Write-Host "=== 1. Running cargo test --release ==="
 Push-Location $appDir
 try {
     cargo test --release
     if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
 
-    Write-Host "`n=== 2. Compilando voiceclean.exe (--release) ==="
+    Write-Host "`n=== 2. Building voiceclean.exe (--release) ==="
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally {
     Pop-Location
 }
 
-Write-Host "`n=== 3. Empaquetando bundle portable ==="
+Write-Host "`n=== 3. Packaging portable bundle ==="
 if (Test-Path $stageDir) {
     Remove-Item -Recurse -Force $stageDir
 }
@@ -37,7 +37,7 @@ $readmeSrc = Join-Path $root "README.md"
 
 foreach ($p in @($exeSrc, $dllSrc, $mdlSrc, $licSrc, $notSrc, $readmeSrc)) {
     if (-not (Test-Path $p)) {
-        throw "No se encontro archivo requerido: $p"
+        throw "Required file not found: $p"
     }
 }
 
@@ -62,11 +62,11 @@ if (-not $running) {
     Move-Item -Force $stageDir $distDir
     $activeBundle = $distDir
 } else {
-    Write-Host "[AVISO] voiceclean.exe esta en ejecucion en dist\VoiceClean; nuevo build dejado en dist\VoiceClean-staging."
+    Write-Host "[WARN] voiceclean.exe is currently running in dist\VoiceClean; new build left in dist\VoiceClean-staging."
     $activeBundle = $stageDir
 }
 
 Get-ChildItem $activeBundle | Select-Object Name, Length | Format-Table -AutoSize
-Write-Host "Bundle listo : $activeBundle\voiceclean.exe"
+Write-Host "Bundle ready : $activeBundle\voiceclean.exe"
 Write-Host "Release ZIP  : $zipPath"
 Write-Host "SHA256SUMS   : $sumPath ($hash)"

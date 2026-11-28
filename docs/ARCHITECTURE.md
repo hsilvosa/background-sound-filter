@@ -1,30 +1,30 @@
-# Arquitectura técnica de VoiceClean
+# VoiceClean Technical Architecture
 
-## 1. Cadena de audio en tiempo real (48 kHz · 10 ms)
+## 1. Real-Time Audio Pipeline (48 kHz · 10 ms Frames)
 
 ```text
-Micrófono WASAPI ──► [RingBuffer SPSC] ──► Hilo DSP (audio-dsp) ──► [RingBuffer SPSC] ──► VB-Cable (CABLE Input)
-                                                 │                                              │
-                                                 ├─ 1. Paso alto Butterworth 2º orden (75 Hz)   └─► (Opcional) Monitor auriculares
-                                                 ├─ 2. DeepFilterNet 3 (df_process_frame, 480 muestras)
-                                                 ├─ 3. Soft Gate opcional (-18 dB, hold 350 ms)
-                                                 └─ 4. Limitador suave (knee 0.92, techo ±0.999)
+WASAPI Mic ──► [SPSC RingBuffer] ──► DSP Thread (audio-dsp) ──► [SPSC RingBuffer] ──► VB-Cable (CABLE Input)
+                                              │                                                │
+                                              ├─ 1. 2nd-order Butterworth HPF (75 Hz)          └─► (Optional) Headphone monitor
+                                              ├─ 2. DeepFilterNet 3 (df_process_frame, 480 samples)
+                                              ├─ 3. Optional Soft Gate (-18 dB, 350 ms hold)
+                                              └─ 4. Soft Limiter (0.92 knee, +/-0.999 ceiling)
 ```
 
-### Garantías de latencia y estabilidad
-- **Callbacks WASAPI sin bloqueos (*lock-free*):** los callbacks de `cpal` nunca hacen asignaciones dinámicas ni esperan mutex; solo empujan/leen muestras en anillos SPSC (`ringbuf`).
-- **Control de deriva de reloj (*clock-drift guard*):** si el micrófono USB y `CABLE Input` acumulan deriva tras horas de uso (> 100 ms en el anillo de entrada), el hilo DSP recorta el excedente manteniendo la latencia acotada.
-- **Auto-reconexión WASAPI:** el hilo supervisor (`audio-supervisor`) posee los `cpal::Stream`, detecta errores de flujo (desconexión USB o suspensión de Windows) y reconstruye los streams cada 1,5 s sin recargar `deepfilter.dll`.
-- **Protección contra bucles VB-Cable:**
-  - En selección automática de salida se prioriza siempre `CABLE Input` de 2 canales (evitando `CABLE In 16ch`).
-  - En selección automática de entrada se ignora `CABLE Output` si Windows lo hubiera fijado por error.
-- **0 % GPU en segundo plano:** al minimizar a la bandeja del sistema (`ViewportCommand::Visible(false)`), `eframe` deja de programar repintados; un hilo dedicado escucha `MenuEvent` y `TrayIconEvent` para despertar la ventana bajo demanda.
+### Latency & Stability Guarantees
+- Lock-free WASAPI callbacks: `cpal` audio callbacks perform no heap allocations or mutex waits, only reading and writing lock-free SPSC ring buffers (`ringbuf`).
+- Clock-drift guard: if a USB microphone and `CABLE Input` drift over long sessions (> 100 ms buffered on input), the DSP worker trims excess samples to keep end-to-end latency bounded.
+- WASAPI auto-reconnect: the `audio-supervisor` thread owns `cpal::Stream` instances, detects stream errors on device unplug or system sleep, and rebuilds streams every 1.5 s without reloading `deepfilter.dll`.
+- VB-Cable loop protection:
+  - Auto output selection prioritizes 2-channel `CABLE Input` over `CABLE In 16ch`.
+  - Auto input selection skips `CABLE Output` if Windows accidentally sets it as default microphone.
+- 0% GPU when minimized: hiding the window stops `egui` repaints, while dedicated tray listener threads handle menu actions and wake/close the Win32 `HWND` directly (`ShowWindow`, `SetForegroundWindow`, `PostMessageW`).
 
-## 2. Rendimiento medido (AMD Ryzen 7 5700X)
+## 2. Measured Performance (AMD Ryzen 7 5700X)
 
-| Métrica | Valor observado |
+| Metric | Observed Value |
 | :--- | :--- |
-| Uso de GPU | **0 %** (inferencia 100 % en CPU) |
-| Tiempo medio por bloque de 10 ms | **~0,615 ms** (`RTF = 0,061`) |
-| Tamaño del binario `voiceclean.exe` | **~5,3 MB** (+ `deepfilter.dll` 13 MB + modelo 7,6 MB) |
-| Tamaño de ventana / RAM típico | Ligero (~30–60 MB en ejecución) |
+| GPU usage | 0% (CPU-only inference) |
+| Mean DSP time per 10 ms frame | ~0.53–0.61 ms (RTF ~ 0.05–0.06) |
+| Executable size (`voiceclean.exe`) | ~5.8 MB (+ 13.7 MB `deepfilter.dll` + 8.0 MB ONNX archive) |
+| Typical runtime memory | ~30–60 MB |

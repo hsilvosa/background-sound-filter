@@ -1,16 +1,16 @@
 # Third-Party Notices & Attributions
 
-This project (**VoiceClean / background-sound-filter**) is licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
-It redistributes or relies upon the following open-source libraries, neural models, and optional external drivers:
+This project (`VoiceClean` / `background-sound-filter`) is licensed under the MIT License (see [`LICENSE`](LICENSE)).
+It redistributes or interfaces with the following open-source libraries, neural models, and optional external drivers:
 
 ---
 
 ## 1. DeepFilterNet 3 (Core Noise Suppression Engine)
 
-- **Upstream Repository:** <https://github.com/Rikorose/DeepFilterNet>
-- **Author & Copyright:** Copyright (c) Hendrik Schröter and contributors
-- **License:** Dual-licensed under **MIT** OR **Apache-2.0** (at your option)
-- **Bundled Artifacts:** `deepfilter.dll` (`libDF` C API runtime) and `DeepFilterNet3_onnx.tar.gz` (DeepFilterNet3 model weights), distributed via [`deepfilternet-slim`](https://github.com/kiwi-data/deepfilternet-slim) (MIT License, Copyright (c) 2026 kiwi-data).
+- Upstream repository: <https://github.com/Rikorose/DeepFilterNet>
+- Author & copyright: Copyright (c) Hendrik Schröter and contributors
+- License: Dual-licensed under MIT or Apache-2.0
+- Bundled artifacts: `deepfilter.dll` (`libDF` C API runtime) and `DeepFilterNet3_onnx.tar.gz` (DeepFilterNet3 weights), packaged via [`deepfilternet-slim`](https://github.com/kiwi-data/deepfilternet-slim) (MIT License, Copyright (c) 2026 kiwi-data).
 
 ### Academic Citations
 
@@ -51,7 +51,7 @@ All Rust dependencies used by the native `VoiceClean` Windows application are pe
 | Crate | License | Purpose |
 | :--- | :--- | :--- |
 | `cpal` | Apache-2.0 | Cross-platform / Windows WASAPI audio I/O |
-| `eframe` / `egui` | MIT OR Apache-2.0 | Native immediate-mode GPU/CPU UI framework |
+| `eframe` / `egui` | MIT OR Apache-2.0 | Native immediate-mode UI framework |
 | `tray-icon` / `muda` | MIT OR Apache-2.0 | Windows system tray icon and context menu |
 | `ringbuf` | MIT OR Apache-2.0 | Lock-free SPSC ring buffers |
 | `crossbeam-channel` | MIT OR Apache-2.0 | Multi-producer/consumer message channels |
@@ -66,9 +66,9 @@ All Rust dependencies used by the native `VoiceClean` Windows application are pe
 
 ## 3. Virtual Audio Driver (Not Bundled)
 
-- **VB-Cable (VB-Audio Virtual Cable):** <https://vb-audio.com/Cable/>
-- **License:** Freeware / Donationware by VB-Audio Software (Vincent Burel).
-- VB-Cable is **not redistributed** in this repository or release archives; users install it separately on Windows.
+- VB-Cable (VB-Audio Virtual Cable): <https://vb-audio.com/Cable/>
+- License: Freeware / Donationware by VB-Audio Software (Vincent Burel).
+- VB-Cable is not redistributed in this repository or release archives; users install it separately on Windows.
 
 ---
 
@@ -76,7 +76,7 @@ All Rust dependencies used by the native `VoiceClean` Windows application are pe
 
 The repository preserves the Python CLI prototype (`src/voiceclean/`) and experimental quality benchmarks (`scripts/test_cuda_studio.py`), which interface with optional open-source models downloaded at runtime only when explicitly invoked:
 
-- **DPDFNet (`Ceva-IP/DPDFNet`):** <https://github.com/ceva-ip/DPDFNet> — Apache-2.0 License
-- **LavaSR (`ysharma3501/LavaSR` / `Topping1/LavaSR-ONNX`):** <https://github.com/ysharma3501/LavaSR> — Apache-2.0 License
-- **Resemble Enhance (`resemble-ai/resemble-enhance`):** <https://github.com/resemble-ai/resemble-enhance> — MIT License
-- **NumPy / SciPy / sounddevice / psutil / onnxruntime-directml:** BSD-3-Clause / MIT Licenses
+- DPDFNet (`Ceva-IP/DPDFNet`): <https://github.com/ceva-ip/DPDFNet> — Apache-2.0 License
+- LavaSR (`ysharma3501/LavaSR` / `Topping1/LavaSR-ONNX`): <https://github.com/ysharma3501/LavaSR> — Apache-2.0 License
+- Resemble Enhance (`resemble-ai/resemble-enhance`): <https://github.com/resemble-ai/resemble-enhance> — MIT License
+- NumPy / SciPy / sounddevice / psutil / onnxruntime-directml: BSD-3-Clause / MIT Licenses
