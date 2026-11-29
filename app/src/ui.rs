@@ -312,6 +312,39 @@ impl eframe::App for VoiceCleanApp {
                         });
                 }
 
+                // --- Warning Banner if VB-Cable driver latency buffer is at high default (e.g. 7168) ---
+                if self.devices.has_vbcable {
+                    if let Some(samples) = self.devices.vbcable_latency_samples {
+                        if samples > 2048 {
+                            let approx_ms = ((samples as f32 / 48.0).round()) as u32;
+                            egui::Frame::default()
+                                .fill(Color32::from_rgb(55, 36, 12))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(180, 110, 20)))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "⚠ VB-Cable tiene latencia alta ({samples} muestras ≈ {approx_ms} ms). Options -> Max Latency -> 1024."
+                                            ))
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(253, 224, 71)),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("Panel VB-Cable").clicked() {
+                                                    launch_vbcable_control_panel();
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                        }
+                    }
+                }
+
                 // --- Live Audio Card ---
                 card_frame().show(ui, |ui| {
                     custom_db_meter(
@@ -846,4 +879,46 @@ fn apply_dark_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
     visuals.widgets.active.corner_radius = CornerRadius::same(6);
     ctx.set_visuals(visuals);
+}
+
+#[cfg(target_os = "windows")]
+fn launch_vbcable_control_panel() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let exe_path = std::path::Path::new(r"C:\Program Files\VB\CABLE\VBCABLE_ControlPanel.exe");
+    if !exe_path.is_file() {
+        let _ = open::that(VBCABLE_URL);
+        return;
+    }
+
+    let op: Vec<u16> = OsStr::new("runas").encode_wide().chain(Some(0)).collect();
+    let file: Vec<u16> = exe_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            0,
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn launch_vbcable_control_panel() {
+    let _ = open::that(VBCABLE_URL);
 }

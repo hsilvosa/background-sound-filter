@@ -45,6 +45,7 @@ Grab the latest `VoiceClean-vX.Y.Z-windows-x64.zip` archive from [Releases](http
    - Microphone: select your physical microphone.
    - Virtual Output: leave on `Auto (CABLE Input)` (automatically prefers 2-channel `CABLE Input`).
 4. In Discord, OBS, Teams, or games: choose `CABLE Output (VB-Audio Virtual Cable)` as your input device.
+5. *(Optional, for minimum delay)*: VB-Cable defaults to a `7168`-sample buffer (~75–110 ms roundtrip). If you notice a slight delay in Discord, open `C:\Program Files\VB\CABLE\VBCABLE_ControlPanel.exe` as Administrator (or click `Panel VB-Cable` in VoiceClean's warning banner), set `Options -> Set Max Latency` to `1024` (or `2048`), and run `Options -> Restart Audio Engine`.
 
 ---
 

@@ -1,7 +1,7 @@
 //! Windows WASAPI audio capture/playback, lock-free SPSC rings, monitor, and auto-reconnect.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use crate::config::AppConfig;
 use crate::dsp::{FrameTelemetry, VoiceCleanDsp, FRAME_SIZE, SAMPLE_RATE};
 
 const RING_CAPACITY: usize = SAMPLE_RATE as usize / 2; // 500 ms lock-free ring
-const DRIFT_TRIM_THRESHOLD: usize = FRAME_SIZE * 10; // 100 ms max backlog
+const DRIFT_TRIM_THRESHOLD: usize = FRAME_SIZE * 3; // 30 ms max input backlog
 
 #[derive(Debug, Clone)]
 pub struct AudioDeviceInfo {
@@ -30,7 +30,40 @@ pub struct DeviceList {
     pub outputs: Vec<AudioDeviceInfo>,
     pub has_vbcable: bool,
     pub windows_default_output_is_vbcable: bool,
+    pub vbcable_latency_samples: Option<u32>,
 }
+
+#[cfg(target_os = "windows")]
+fn read_vbcable_latency_samples() -> Option<u32> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let key = hklm
+        .open_subkey("SYSTEM\\CurrentControlSet\\Services\\VB-Cable")
+        .ok()?;
+    key.get_value::<u32, _>("VBAudioCableWDM_Latency").ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_vbcable_latency_samples() -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn elevate_dsp_thread_priority() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn elevate_dsp_thread_priority() {}
 
 pub fn wasapi_host() -> Host {
     cpal::host_from_id(cpal::HostId::Wasapi).unwrap_or_else(|_| cpal::default_host())
@@ -93,11 +126,18 @@ pub fn list_wasapi_devices() -> DeviceList {
         }
     }
 
+    let vbcable_latency_samples = if has_vbcable {
+        read_vbcable_latency_samples()
+    } else {
+        None
+    };
+
     DeviceList {
         inputs,
         outputs,
         has_vbcable,
         windows_default_output_is_vbcable,
+        vbcable_latency_samples,
     }
 }
 
@@ -198,17 +238,24 @@ pub struct AudioControlHandle {
     dsp_tx: Sender<DspMsg>,
     sup_tx: Sender<SupMsg>,
     shutdown: Arc<AtomicBool>,
+    dsp_thread: Arc<OnceLock<thread::Thread>>,
 }
 
 impl AudioControlHandle {
     pub fn update_dsp_config(&self, cfg: AppConfig) {
         let _ = self.dsp_tx.send(DspMsg::UpdateConfig(cfg));
+        if let Some(t) = self.dsp_thread.get() {
+            t.unpark();
+        }
     }
 
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         let _ = self.sup_tx.send(SupMsg::Shutdown);
         let _ = self.dsp_tx.send(DspMsg::Shutdown);
+        if let Some(t) = self.dsp_thread.get() {
+            t.unpark();
+        }
     }
 }
 
@@ -217,6 +264,7 @@ pub struct AudioController {
     sup_tx: Sender<SupMsg>,
     pub telemetry: Arc<Telemetry>,
     shutdown: Arc<AtomicBool>,
+    dsp_thread: Arc<OnceLock<thread::Thread>>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -225,6 +273,7 @@ impl AudioController {
         let dsp = VoiceCleanDsp::new(&initial_cfg)?;
         let telemetry = Arc::new(Telemetry::new());
         let shutdown = Arc::new(AtomicBool::new(false));
+        let dsp_thread = Arc::new(OnceLock::new());
 
         let (dsp_tx, dsp_rx) = unbounded::<DspMsg>();
         let (sup_tx, sup_rx) = unbounded::<SupMsg>();
@@ -232,19 +281,21 @@ impl AudioController {
         let dsp_handle = {
             let tel = Arc::clone(&telemetry);
             let shut = Arc::clone(&shutdown);
+            let dt = Arc::clone(&dsp_thread);
             thread::Builder::new()
                 .name("audio-dsp".to_string())
-                .spawn(move || run_dsp_worker(dsp, dsp_rx, tel, shut))
+                .spawn(move || run_dsp_worker(dsp, dsp_rx, tel, shut, dt))
                 .map_err(|e| format!("No se pudo lanzar hilo DSP: {e}"))?
         };
 
         let sup_handle = {
             let tel = Arc::clone(&telemetry);
             let shut = Arc::clone(&shutdown);
+            let dt = Arc::clone(&dsp_thread);
             let dsp_tx_clone = dsp_tx.clone();
             thread::Builder::new()
                 .name("audio-supervisor".to_string())
-                .spawn(move || run_supervisor(initial_cfg, sup_rx, dsp_tx_clone, tel, shut))
+                .spawn(move || run_supervisor(initial_cfg, sup_rx, dsp_tx_clone, tel, shut, dt))
                 .map_err(|e| format!("No se pudo lanzar hilo supervisor: {e}"))?
         };
 
@@ -253,6 +304,7 @@ impl AudioController {
             sup_tx,
             telemetry,
             shutdown,
+            dsp_thread,
             handles: vec![sup_handle, dsp_handle],
         })
     }
@@ -262,6 +314,7 @@ impl AudioController {
             dsp_tx: self.dsp_tx.clone(),
             sup_tx: self.sup_tx.clone(),
             shutdown: Arc::clone(&self.shutdown),
+            dsp_thread: Arc::clone(&self.dsp_thread),
         }
     }
 
@@ -269,10 +322,16 @@ impl AudioController {
         self.shutdown.store(true, Ordering::SeqCst);
         let _ = self.sup_tx.send(SupMsg::Shutdown);
         let _ = self.dsp_tx.send(DspMsg::Shutdown);
+        if let Some(t) = self.dsp_thread.get() {
+            t.unpark();
+        }
     }
 
     pub fn update_dsp_config(&self, cfg: AppConfig) {
         let _ = self.dsp_tx.send(DspMsg::UpdateConfig(cfg));
+        if let Some(t) = self.dsp_thread.get() {
+            t.unpark();
+        }
     }
 
     pub fn update_devices(&self, cfg: AppConfig) {
@@ -289,6 +348,9 @@ impl AudioController {
         }
         let _ = self.sup_tx.send(SupMsg::Shutdown);
         let _ = self.dsp_tx.send(DspMsg::Shutdown);
+        if let Some(t) = self.dsp_thread.get() {
+            t.unpark();
+        }
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
@@ -306,7 +368,11 @@ fn run_dsp_worker(
     rx: Receiver<DspMsg>,
     telemetry: Arc<Telemetry>,
     shutdown: Arc<AtomicBool>,
+    dsp_thread: Arc<OnceLock<thread::Thread>>,
 ) {
+    elevate_dsp_thread_priority();
+    let _ = dsp_thread.set(thread::current());
+
     let mut in_cons: Option<HeapCons<f32>> = None;
     let mut out_prod: Option<HeapProd<f32>> = None;
     let mut mon_prod: Option<HeapProd<f32>> = None;
@@ -338,19 +404,19 @@ fn run_dsp_worker(
         }
 
         let Some(ic) = in_cons.as_mut() else {
-            thread::sleep(Duration::from_millis(5));
+            thread::park_timeout(Duration::from_millis(5));
             continue;
         };
 
         if ic.occupied_len() < FRAME_SIZE {
-            thread::sleep(Duration::from_micros(700));
+            thread::park_timeout(Duration::from_millis(5));
             continue;
         }
 
-        // Clock-drift guard on input ring
+        // Clock-drift guard on input ring (keep <= 30 ms buffered)
         let occ = ic.occupied_len();
         if occ > DRIFT_TRIM_THRESHOLD {
-            let drop_n = occ - FRAME_SIZE * 2;
+            let drop_n = occ - FRAME_SIZE;
             ic.skip(drop_n);
             telemetry.xruns.fetch_add(1, Ordering::Relaxed);
         }
@@ -396,6 +462,7 @@ fn run_supervisor(
     dsp_tx: Sender<DspMsg>,
     telemetry: Arc<Telemetry>,
     shutdown: Arc<AtomicBool>,
+    dsp_thread: Arc<OnceLock<thread::Thread>>,
 ) {
     let mut active: Option<ActiveStreams> = None;
     let mut next_retry = Instant::now();
@@ -433,7 +500,7 @@ fn run_supervisor(
         }
 
         if active.is_none() && Instant::now() >= next_retry {
-            match open_streams(&cfg, &dsp_tx, &telemetry) {
+            match open_streams(&cfg, &dsp_tx, &telemetry, &dsp_thread) {
                 Ok(streams) => {
                     active = Some(streams);
                 }
@@ -611,6 +678,7 @@ fn open_streams(
     cfg: &AppConfig,
     dsp_tx: &Sender<DspMsg>,
     telemetry: &Arc<Telemetry>,
+    dsp_thread: &Arc<OnceLock<thread::Thread>>,
 ) -> Result<ActiveStreams, String> {
     let host = wasapi_host();
     let in_dev = resolve_input(&host, cfg.input_device.as_deref())?;
@@ -627,7 +695,14 @@ fn open_streams(
 
     let error_flag = Arc::new(AtomicBool::new(false));
 
-    let in_stream = build_input_stream(&in_dev, &in_cfg, in_fmt, in_prod, Arc::clone(&error_flag))?;
+    let in_stream = build_input_stream(
+        &in_dev,
+        &in_cfg,
+        in_fmt,
+        in_prod,
+        Arc::clone(&error_flag),
+        Arc::clone(dsp_thread),
+    )?;
     let out_stream = build_output_stream(
         &out_dev,
         &out_cfg,
@@ -666,16 +741,20 @@ fn open_streams(
         out_prod,
         mon_prod: mon_prod_opt,
     });
+    if let Some(t) = dsp_thread.get() {
+        t.unpark();
+    }
 
-    in_stream
-        .play()
-        .map_err(|e| format!("No se pudo iniciar captura: {e}"))?;
+    // Start playback sinks before capture so the very first processed frame drains with zero startup backlog.
     out_stream
         .play()
         .map_err(|e| format!("No se pudo iniciar salida: {e}"))?;
     if let Some(ref ms) = mon_stream_opt {
         let _ = ms.play();
     }
+    in_stream
+        .play()
+        .map_err(|e| format!("No se pudo iniciar captura: {e}"))?;
 
     telemetry.set_status(1, format!("{in_name}  ->  {out_name}"));
 
@@ -731,6 +810,7 @@ fn build_input_stream(
     fmt: SampleFormat,
     mut prod: HeapProd<f32>,
     err_flag: Arc<AtomicBool>,
+    dsp_thread: Arc<OnceLock<thread::Thread>>,
 ) -> Result<Stream, String> {
     let ch = cfg.channels as usize;
     let sr = cfg.sample_rate.0;
@@ -749,6 +829,11 @@ fn build_input_stream(
                     mono_buf.push(sum / ch as f32);
                 }
                 push_mono_resampled(&mono_buf, sr, &mut prod, &mut phase, &mut prev_sample);
+                if prod.occupied_len() >= FRAME_SIZE {
+                    if let Some(t) = dsp_thread.get() {
+                        t.unpark();
+                    }
+                }
             },
             err_cb,
             None,
@@ -762,6 +847,11 @@ fn build_input_stream(
                     mono_buf.push(sum / ch as f32);
                 }
                 push_mono_resampled(&mono_buf, sr, &mut prod, &mut phase, &mut prev_sample);
+                if prod.occupied_len() >= FRAME_SIZE {
+                    if let Some(t) = dsp_thread.get() {
+                        t.unpark();
+                    }
+                }
             },
             err_cb,
             None,
@@ -775,6 +865,11 @@ fn build_input_stream(
                     mono_buf.push(sum / ch as f32);
                 }
                 push_mono_resampled(&mono_buf, sr, &mut prod, &mut phase, &mut prev_sample);
+                if prod.occupied_len() >= FRAME_SIZE {
+                    if let Some(t) = dsp_thread.get() {
+                        t.unpark();
+                    }
+                }
             },
             err_cb,
             None,
@@ -784,24 +879,50 @@ fn build_input_stream(
     .map_err(|e| format!("build_input_stream: {e}"))
 }
 
+fn prepare_output_block(
+    cons: &mut HeapCons<f32>,
+    frames_needed: usize,
+    dst_sr: u32,
+    cur_sample: &mut f32,
+    next_sample: &mut f32,
+    primed: &mut bool,
+) -> bool {
+    let needed_in = if dst_sr == SAMPLE_RATE {
+        frames_needed
+    } else {
+        ((frames_needed as f64 * SAMPLE_RATE as f64) / dst_sr as f64).ceil() as usize + 2
+    };
+
+    let occ = cons.occupied_len();
+    if !*primed {
+        if occ < needed_in {
+            return false;
+        }
+        if occ > needed_in + FRAME_SIZE / 2 {
+            cons.skip(occ - needed_in);
+        }
+        if dst_sr != SAMPLE_RATE {
+            *cur_sample = cons.try_pop().unwrap_or(0.0);
+            *next_sample = cons.try_pop().unwrap_or(*cur_sample);
+        }
+        *primed = true;
+        return true;
+    }
+
+    if occ > needed_in + FRAME_SIZE {
+        cons.skip(occ - (needed_in + FRAME_SIZE / 4));
+    }
+    true
+}
+
 fn pop_mono_resampled(
     cons: &mut HeapCons<f32>,
     dst_sr: u32,
     phase: &mut f64,
     cur_sample: &mut f32,
     next_sample: &mut f32,
-    primed: &mut bool,
     telemetry: &Telemetry,
 ) -> f32 {
-    if !*primed {
-        if cons.occupied_len() < FRAME_SIZE * 2 {
-            return 0.0;
-        }
-        *cur_sample = cons.try_pop().unwrap_or(0.0);
-        *next_sample = cons.try_pop().unwrap_or(*cur_sample);
-        *primed = true;
-    }
-
     if dst_sr == SAMPLE_RATE {
         match cons.try_pop() {
             Some(s) => {
@@ -847,6 +968,18 @@ fn build_output_stream(
         SampleFormat::F32 => dev.build_output_stream(
             cfg,
             move |data: &mut [f32], _| {
+                let frames_needed = data.len() / ch;
+                if !prepare_output_block(
+                    &mut cons,
+                    frames_needed,
+                    sr,
+                    &mut cur_sample,
+                    &mut next_sample,
+                    &mut primed,
+                ) {
+                    data.fill(0.0);
+                    return;
+                }
                 for frame in data.chunks_exact_mut(ch) {
                     let s = pop_mono_resampled(
                         &mut cons,
@@ -854,7 +987,6 @@ fn build_output_stream(
                         &mut phase,
                         &mut cur_sample,
                         &mut next_sample,
-                        &mut primed,
                         &telemetry,
                     );
                     frame.fill(s);
@@ -866,6 +998,18 @@ fn build_output_stream(
         SampleFormat::I16 => dev.build_output_stream(
             cfg,
             move |data: &mut [i16], _| {
+                let frames_needed = data.len() / ch;
+                if !prepare_output_block(
+                    &mut cons,
+                    frames_needed,
+                    sr,
+                    &mut cur_sample,
+                    &mut next_sample,
+                    &mut primed,
+                ) {
+                    data.fill(0);
+                    return;
+                }
                 for frame in data.chunks_exact_mut(ch) {
                     let s = pop_mono_resampled(
                         &mut cons,
@@ -873,7 +1017,6 @@ fn build_output_stream(
                         &mut phase,
                         &mut cur_sample,
                         &mut next_sample,
-                        &mut primed,
                         &telemetry,
                     );
                     let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
@@ -886,6 +1029,18 @@ fn build_output_stream(
         SampleFormat::U16 => dev.build_output_stream(
             cfg,
             move |data: &mut [u16], _| {
+                let frames_needed = data.len() / ch;
+                if !prepare_output_block(
+                    &mut cons,
+                    frames_needed,
+                    sr,
+                    &mut cur_sample,
+                    &mut next_sample,
+                    &mut primed,
+                ) {
+                    data.fill(32768);
+                    return;
+                }
                 for frame in data.chunks_exact_mut(ch) {
                     let s = pop_mono_resampled(
                         &mut cons,
@@ -893,7 +1048,6 @@ fn build_output_stream(
                         &mut phase,
                         &mut cur_sample,
                         &mut next_sample,
-                        &mut primed,
                         &telemetry,
                     );
                     let q = ((s.clamp(-1.0, 1.0) * 32767.0) + 32768.0).round() as u16;
