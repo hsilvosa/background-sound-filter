@@ -1,3 +1,7 @@
+param(
+    [string]$Version = "v0.2.0"
+)
+
 $ErrorActionPreference = "Stop"
 
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
@@ -6,7 +10,7 @@ $appDir = Join-Path $root "app"
 $distRoot = Join-Path $root "dist"
 $stageDir = Join-Path $distRoot "VoiceClean-staging"
 $distDir = Join-Path $distRoot "VoiceClean"
-$version = "v0.1.0"
+$verNum = $Version.TrimStart('v', 'V')
 
 Write-Host "=== 1. Running cargo test --release ==="
 Push-Location $appDir
@@ -21,7 +25,7 @@ try {
     Pop-Location
 }
 
-Write-Host "`n=== 3. Packaging portable bundle ==="
+Write-Host "`n=== 3. Packaging portable bundle ($Version) ==="
 if (Test-Path $stageDir) {
     Remove-Item -Recurse -Force $stageDir
 }
@@ -48,11 +52,43 @@ Copy-Item -Force $licSrc (Join-Path $stageDir "LICENSE")
 Copy-Item -Force $notSrc (Join-Path $stageDir "THIRD_PARTY_NOTICES.md")
 Copy-Item -Force $readmeSrc (Join-Path $stageDir "README.md")
 
-$zipPath = Join-Path $distRoot "VoiceClean-$version-windows-x64.zip"
-$sumPath = Join-Path $distRoot "SHA256SUMS.txt"
+$zipName = "VoiceClean-$Version-windows-x64.zip"
+$zipPath = Join-Path $distRoot $zipName
 Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
-$hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-"$hash  VoiceClean-$version-windows-x64.zip" | Set-Content -Path $sumPath -Encoding ASCII
+
+$releaseFiles = @($zipPath)
+
+# 4. Optional Inno Setup installer if ISCC.exe is installed locally
+$issPath = Join-Path $root "installer\VoiceClean.iss"
+$isccCandidates = @(
+    (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+    "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+) | Where-Object { $_ -and (Test-Path $_) }
+
+$iscc = $isccCandidates | Select-Object -First 1
+if ($iscc -and (Test-Path $issPath)) {
+    Write-Host "`n=== 4. Building Windows installer via Inno Setup ==="
+    & $iscc "/DMyAppVersion=$verNum" "/DSourceDir=$stageDir" "/O$distRoot" $issPath
+    if ($LASTEXITCODE -ne 0) { throw "ISCC installer build failed" }
+    $setupPath = Join-Path $distRoot "VoiceClean-v$verNum-setup-x64.exe"
+    if (Test-Path $setupPath) {
+        $releaseFiles += $setupPath
+    }
+} else {
+    Write-Host "`n[INFO] Inno Setup (ISCC.exe) not found locally; skipped .exe installer (CI builds it on tag push)."
+}
+
+# 5. Generate SHA256SUMS.txt for all built release artifacts
+$sumPath = Join-Path $distRoot "SHA256SUMS.txt"
+$sumLines = @()
+foreach ($f in $releaseFiles) {
+    $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+    $fname = Split-Path -Leaf $f
+    $sumLines += "$hash  $fname"
+}
+$sumLines | Set-Content -Path $sumPath -Encoding ASCII
 
 $running = Get-Process -Name "voiceclean" -ErrorAction SilentlyContinue
 if (-not $running) {
@@ -68,5 +104,8 @@ if (-not $running) {
 
 Get-ChildItem $activeBundle | Select-Object Name, Length | Format-Table -AutoSize
 Write-Host "Bundle ready : $activeBundle\voiceclean.exe"
-Write-Host "Release ZIP  : $zipPath"
-Write-Host "SHA256SUMS   : $sumPath ($hash)"
+foreach ($f in $releaseFiles) {
+    Write-Host "Release file : $f"
+}
+Write-Host "SHA256SUMS   : $sumPath"
+Get-Content $sumPath | Out-Host

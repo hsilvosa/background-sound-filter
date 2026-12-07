@@ -50,7 +50,8 @@ All Rust dependencies used by the native `VoiceClean` Windows application are pe
 
 | Crate | License | Purpose |
 | :--- | :--- | :--- |
-| `cpal` | Apache-2.0 | Cross-platform / Windows WASAPI audio I/O |
+| `cpal` | Apache-2.0 | Cross-platform / Windows WASAPI fallback audio I/O |
+| `windows` | MIT OR Apache-2.0 | Low-latency Windows `IAudioClient3` WASAPI bindings |
 | `eframe` / `egui` | MIT OR Apache-2.0 | Native immediate-mode UI framework |
 | `tray-icon` / `muda` | MIT OR Apache-2.0 | Windows system tray icon and context menu |
 | `ringbuf` | MIT OR Apache-2.0 | Lock-free SPSC ring buffers |
